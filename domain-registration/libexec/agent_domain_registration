@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+# -*- encoding: utf-8; py-indent-offset: 4 -*-
+# Copyright (C) 2026 Ilya Rassadin <elcamlost@gmail.com> - License: GNU GPL v2
+#
+# Checkmk special agent: domain registration / expiry monitoring via RDAP.
+#
+# RDAP (the structured JSON successor to WHOIS) is used for every domain. gTLDs
+# and bootstrapped ccTLDs are resolved through the IANA bootstrap redirector
+# (rdap.org). TLDs that run RDAP but are absent from the IANA bootstrap ("stealth"
+# servers) are reached through a built-in, overridable endpoint table -- notably
+# .ru/.su/.рф via the RIPN/TCI server fronted by cctld.ru, and .io/.me via
+# Identity Digital.
+#
+# One JSON record per domain is emitted under the <<<domain_registration>>> section;
+# the check plugin turns each record into a service.
+#
+# Registration data changes on a scale of days, while checks run every minute or
+# so and public RDAP servers rate-limit sustained polling. Definitive lookups
+# (a successful answer or a 404 not-found) are therefore cached on disk and
+# reused for --cache-ttl seconds (default one day); transient errors are never
+# cached, so they retry on the next cycle. --cache-ttl 0 disables caching.
+#
+# The agent runs once per host with all of that host's domains, so the cache is
+# a single per-host document (--cache-scope, the host name) holding every
+# domain: one read at startup, one write at the end.
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+# Redirector that follows the IANA RDAP bootstrap. Used for any TLD not in the
+# endpoint table below (all gTLDs and bootstrapped ccTLDs).
+RDAP_DEFAULT_BASE = "https://rdap.org/domain/"
+
+USER_AGENT = "checkmk-domain-registration/1.0 (+https://github.com/elcamlost/checkmk-domain-registration)"
+
+# Off-bootstrap RDAP endpoints: TLDs that serve RDAP but are not discoverable via
+# the IANA bootstrap. Each value is a base URL to which the (IDNA-encoded) domain
+# is appended. Overridable/extendable per rule via --rdap-endpoint tld=url.
+#   .ru/.su/.рф  -> RIPN/TCI registry RDAP, reachable only through the
+#                   Coordination Center proxy (GET works). Returns ripn_state.
+#   .io/.me      -> Identity Digital RDAP (absent from bootstrap).
+_RIPN = "https://cctld.ru/tci-ripn-rdap/domain/"
+_IDENTITY_DIGITAL = "https://rdap.identitydigital.services/rdap/domain/"
+DEFAULT_RDAP_ENDPOINTS = {
+    "ru": _RIPN,
+    "su": _RIPN,
+    "xn--p1ai": _RIPN,  # .рф
+    "io": _IDENTITY_DIGITAL,
+    "me": _IDENTITY_DIGITAL,
+}
+
+# Reuse a lookup for a day by default: registration data barely moves and public
+# RDAP servers rate-limit sustained polling.
+DEFAULT_CACHE_TTL = 86400
+
+# RDAP lookups are I/O-bound, so a few run concurrently to keep worst-case
+# runtime (sequential = timeout x N) inside the Checkmk datasource budget.
+DEFAULT_MAX_LOOKUPS = 3
+
+
+def _to_ascii(domain):
+    """IDNA-encode a possibly-unicode domain (e.g. пример.рф -> xn--...).
+
+    A trailing dot (the fully-qualified form, "example.ru.") is stripped so the
+    TLD can be extracted for endpoint routing.
+    """
+    cleaned = domain.strip().rstrip(".").lower()
+    try:
+        return cleaned.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return cleaned
+
+
+def _parse_date(value):
+    """Parse an RDAP date string into a UTC epoch int, or None.
+
+    RDAP timestamps are RFC 3339 and normally carry an offset, but a bare date,
+    a space-separated form, or a missing offset all yield a *naive* datetime from
+    fromisoformat. Pin those to UTC explicitly -- otherwise .timestamp() would
+    interpret them in the Checkmk server's local timezone and shift the expiry.
+    """
+    if not value:
+        return None
+    # Python < 3.11 fromisoformat does not accept a trailing "Z".
+    text = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
+def rdap_url_for(ascii_domain, endpoints):
+    """Return the RDAP query URL for a domain given the endpoint table."""
+    tld = ascii_domain.rsplit(".", 1)[-1].lower()
+    base = endpoints.get(tld, RDAP_DEFAULT_BASE)
+    return base + ascii_domain
+
+
+def default_rdap_fetch(url, timeout):
+    """Fetch an RDAP domain object as a dict. Raises on any HTTP/network error."""
+    # A rule-supplied --rdap-endpoint could smuggle in file:// or ftp://; refuse
+    # anything that is not HTTP(S) before handing the URL to urlopen.
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("refusing non-HTTP(S) RDAP URL: %s" % url)
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/rdap+json", "User-Agent": USER_AGENT},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (scheme checked above)
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _vcard_props(entity):
+    """Yield the jCard property tuples of an entity, tolerating malformed shapes.
+
+    vcardArray is ["vcard", [[name, params, type, value], ...]]. Registries in
+    the wild send it as JSON null, truncate properties, or use a non-dict for
+    params, so every access here is defensive.
+    """
+    vcard = entity.get("vcardArray")
+    if not isinstance(vcard, list) or len(vcard) < 2 or not isinstance(vcard[1], list):
+        return
+    for prop in vcard[1]:
+        if isinstance(prop, list):
+            yield prop
+
+
+def _rdap_registrar(doc):
+    for entity in doc.get("entities", []):
+        if not isinstance(entity, dict) or "registrar" not in entity.get("roles", []):
+            continue
+        # Prefer an English full-name vCard entry, else the first non-empty one.
+        english = fallback = None
+        for prop in _vcard_props(entity):
+            # A full-name property is ["fn", {params}, "text", "<value>"].
+            if len(prop) < 4 or prop[0] != "fn" or not prop[3]:
+                continue
+            fallback = fallback or prop[3]
+            params = prop[1] if isinstance(prop[1], dict) else {}
+            if params.get("language", "").lower().startswith("en"):
+                english = prop[3]
+        return english or fallback or entity.get("handle")
+    return None
+
+
+def parse_rdap(doc):
+    result = {"expires": None, "created": None, "status": [], "registrar": None, "state": None}
+
+    for event in doc.get("events", []):
+        when = _parse_date(event.get("eventDate"))
+        action = event.get("eventAction")
+        if action == "expiration":
+            result["expires"] = when
+        elif action == "registration":
+            result["created"] = when
+
+    # Standard RDAP status tokens (gTLDs) are space-separated words, e.g.
+    # "client transfer prohibited" / "server hold".
+    status = [str(s) for s in doc.get("status", [])]
+
+    # RIPN extension (.ru/.su/.рф): registration/delegation state lives in
+    # ripn_state, e.g. ["registered", "delegated"]. Surface it both as the
+    # delegation state and as status tokens for the classifier.
+    ripn_state = doc.get("ripn_state")
+    if ripn_state:
+        result["state"] = [str(s) for s in ripn_state]
+        status = status + result["state"]
+
+    result["status"] = status
+    result["registrar"] = _rdap_registrar(doc)
+    return result
+
+
+def query_domain(domain, timeout, endpoints, rdap_fetch):
+    record = {
+        "domain": domain,
+        "source": None,
+        "expires": None,
+        "created": None,
+        "status": [],
+        "registrar": None,
+        "state": None,
+        "not_found": False,
+        "error": None,
+    }
+    url = rdap_url_for(_to_ascii(domain), endpoints)
+    try:
+        record.update(parse_rdap(rdap_fetch(url, timeout)))
+        record["source"] = "rdap"
+    except urllib.error.HTTPError as exc:
+        # 404 is RDAP's answer for "no such domain": it was never registered,
+        # has been dropped, or was re-registered under another server. That is
+        # exactly the alarm condition this plugin exists to catch, so flag it
+        # distinctly instead of flattening it into a generic lookup failure.
+        if exc.code == 404:
+            record["not_found"] = True
+        else:
+            record["error"] = "rdap: %s" % exc
+    except Exception as exc:  # noqa: BLE001 - report, never crash the run
+        record["error"] = "rdap: %s" % exc
+    return record
+
+
+def query_all(domains, timeout, endpoints, rdap_fetch, max_lookups):
+    """Look up several domains, up to max_lookups concurrently. Returns {domain: record}.
+
+    RDAP is network I/O, so a small thread pool turns the worst case from
+    (timeout x N) sequential into roughly (timeout x ceil(N / workers)).
+    query_domain never raises, so no future can fail.
+    """
+    if not domains:
+        return {}
+    workers = max(1, min(max_lookups, len(domains)))
+    if workers == 1:
+        return {d: query_domain(d, timeout, endpoints, rdap_fetch) for d in domains}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(query_domain, d, timeout, endpoints, rdap_fetch): d for d in domains}
+        return {futures[f]: f.result() for f in concurrent.futures.as_completed(futures)}
+
+
+def _default_cache_dir():
+    """Where to persist lookups between runs.
+
+    Under OMD the site's tmp tree is the natural spot; fall back to the system
+    temp dir for standalone/CI use.
+    """
+    omd_root = os.environ.get("OMD_ROOT")
+    if omd_root:
+        return os.path.join(omd_root, "tmp", "check_mk", "domain_registration")
+    return os.path.join(tempfile.gettempdir(), "checkmk_domain_registration")
+
+
+def _cache_file(cache_dir, scope):
+    # One file per host (scope). The agent is invoked once per host with all of
+    # that host's domains, so a single document -- {domain: {cached_at, record}}
+    # -- means one read at startup and one write at the end regardless of how
+    # many domains are attached. Per-host files also avoid concurrent hosts
+    # racing on a shared file.
+    digest = hashlib.sha256(scope.encode("utf-8")).hexdigest()
+    return os.path.join(cache_dir, digest + ".json")
+
+
+def cache_load(cache_dir, scope):
+    """Load a host's cache document: {domain: {"cached_at": epoch, "record": {...}}}."""
+    try:
+        with open(_cache_file(cache_dir, scope), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def cache_store(cache_dir, scope, cache):
+    """Persist a host's cache document. Best-effort: a cache failure never fails the run."""
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        path = _cache_file(cache_dir, scope)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh, ensure_ascii=False)
+        os.replace(tmp, path)  # atomic swap so a concurrent read never sees a partial file
+    except OSError:
+        pass
+
+
+def _fresh_record(entry, ttl, now):
+    """Return the still-fresh record from a cache entry, or None."""
+    if ttl <= 0 or not isinstance(entry, dict):
+        return None
+    cached_at = entry.get("cached_at")
+    record = entry.get("record")
+    if not isinstance(cached_at, (int, float)) or not isinstance(record, dict):
+        return None
+    if now - cached_at >= ttl:
+        return None
+    return record
+
+
+def _cacheable(record):
+    """Cache definitive answers (a successful lookup or a 404 not-found); retry errors."""
+    return record.get("error") is None
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description="Checkmk domain registration/expiry special agent (RDAP)")
+    parser.add_argument("--domain", action="append", dest="domains", default=[], metavar="DOMAIN")
+    parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument(
+        "--rdap-endpoint",
+        action="append",
+        dest="endpoints",
+        default=[],
+        metavar="TLD=URL",
+        help="Override/add an RDAP base URL for a TLD (repeatable).",
+    )
+    parser.add_argument(
+        "--cache-ttl",
+        type=int,
+        default=DEFAULT_CACHE_TTL,
+        metavar="SECONDS",
+        help="Reuse a cached lookup for this many seconds before re-querying (0 disables).",
+    )
+    parser.add_argument(
+        "--max-lookups",
+        type=int,
+        default=DEFAULT_MAX_LOOKUPS,
+        metavar="N",
+        help="Maximum RDAP lookups to run concurrently.",
+    )
+    # Internal plumbing, not user-facing: server_side_calls passes the host name
+    # so each host gets its own cache file. Hidden like --cache-dir.
+    parser.add_argument("--cache-dir", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--cache-scope", default="default", help=argparse.SUPPRESS)
+    return parser.parse_args(argv)
+
+
+def _endpoint_table(overrides):
+    endpoints = dict(DEFAULT_RDAP_ENDPOINTS)
+    for item in overrides:
+        tld, _, url = item.partition("=")
+        url = url.strip()
+        if tld and url:
+            # The domain is appended directly, so the base must end in "/".
+            endpoints[tld.strip().lower()] = url if url.endswith("/") else url + "/"
+    return endpoints
+
+
+def main(argv=None, *, rdap_fetch=None):
+    args = parse_args(argv)
+    rdap_fetch = rdap_fetch or default_rdap_fetch
+    endpoints = _endpoint_table(args.endpoints)
+    cache_dir = args.cache_dir or _default_cache_dir()
+    now = int(time.time())
+
+    caching = args.cache_ttl > 0
+    old_cache = cache_load(cache_dir, args.cache_scope) if caching else {}
+
+    # Split domains into still-fresh cache hits and misses; only misses hit the
+    # network, and those run concurrently.
+    fresh = {}
+    stale = []
+    for domain in args.domains:
+        record = _fresh_record(old_cache.get(domain), args.cache_ttl, now)
+        if record is None:
+            stale.append(domain)
+        else:
+            fresh[domain] = record
+    looked_up = query_all(stale, args.timeout, endpoints, rdap_fetch, args.max_lookups)
+
+    new_cache = {}
+    print("<<<domain_registration:sep(0)>>>")
+    for domain in args.domains:
+        if domain in fresh:
+            record = fresh[domain]
+            new_cache[domain] = old_cache[domain]  # carry the still-fresh entry forward
+        else:
+            record = looked_up[domain]
+            if caching and _cacheable(record):
+                new_cache[domain] = {"cached_at": now, "record": record}
+        print(json.dumps(record, ensure_ascii=False))
+
+    # Rebuilding from this run's domains prunes entries for domains no longer
+    # attached. Only write when the document actually changed.
+    if caching and new_cache != old_cache:
+        cache_store(cache_dir, args.cache_scope, new_cache)
+
+
+if __name__ == "__main__":
+    main()

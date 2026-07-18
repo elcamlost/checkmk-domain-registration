@@ -1,0 +1,32 @@
+title: Domain registration and expiry
+agents: special
+catalog: agentless
+license: GPL
+distribution: check_mk
+description:
+ This check monitors the registration state of DNS domains: whether the
+ registration is paid up (not yet due for renewal), whether the domain is
+ delegated, and its registry/EPP status.
+
+ Data is collected by the {domain_registration} special agent, which runs on the
+ Checkmk server and queries each domain via RDAP (the structured JSON successor
+ to WHOIS). gTLDs and bootstrapped ccTLDs are resolved through the IANA bootstrap
+ redirector. TLDs that run RDAP but are not in the bootstrap use built-in,
+ overridable endpoints: .ru/.su/.рф via the RIPN/TCI registry (fronted by
+ cctld.ru, exposing the {ripn_state} field) and .io/.me via Identity Digital.
+ Further endpoints can be added per rule.
+
+ The service is {WARN}/{CRIT} when the number of days remaining until expiry
+ drops below the configurable lower levels (default 30/14 days), or {CRIT}
+ once the domain has expired. Registry statuses such as {clientHold},
+ {serverHold}, {redemptionPeriod} and {pendingDelete} raise {CRIT}; statuses
+ like {inactive} or {pendingTransfer} raise {WARN}. For .ru/.su/.рф the absence
+ of the {delegated} state raises {WARN}.
+
+ If the RDAP lookup fails the service becomes {UNKNOWN} with the error message.
+
+item:
+ The domain name, e.g. {example.ru}.
+
+inventory:
+ One service is created per domain configured in the special agent rule.
