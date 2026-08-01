@@ -13,8 +13,8 @@ description:
  to WHOIS). gTLDs and bootstrapped ccTLDs are resolved through the IANA bootstrap
  redirector. TLDs that run RDAP but are not in the bootstrap use built-in,
  overridable endpoints: .ru/.su/.рф via the RIPN/TCI registry (fronted by
- cctld.ru, exposing the {ripn_state} field) and .io/.me via Identity Digital.
- Further endpoints can be added per rule.
+ cctld.ru, exposing the {ripn_state} field), .io/.me via Identity Digital, and
+ .kz via the KazNIC registry. Further endpoints can be added per rule.
 
  The service is {WARN}/{CRIT} when the number of days remaining until expiry
  drops below the configurable lower levels (default 30/14 days), or {CRIT}
