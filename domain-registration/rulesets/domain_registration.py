@@ -29,15 +29,18 @@ def _formspec_agent() -> Dictionary:
             "Monitor the registration/expiry state of DNS domains. The special "
             "agent runs on the Checkmk server and looks up each domain via RDAP. "
             "gTLDs and bootstrapped ccTLDs are resolved automatically; .ru/.su/.рф "
-            "(RIPN via cctld.ru) and .io/.me (Identity Digital) use built-in "
-            "off-bootstrap endpoints. Add or override endpoints for other TLDs below."
+            "(RIPN via cctld.ru), .io/.me (Identity Digital) and .kz (KazNIC) use "
+            "built-in off-bootstrap endpoints. Add or override endpoints for other TLDs below."
         ),
         elements={
             "domains": DictElement(
-                required=True,
                 parameter_form=List(
                     title=Title("Domains to monitor"),
-                    help_text=Help("One entry per domain, e.g. example.com or пример.рф."),
+                    help_text=Help(
+                        "One entry per domain, e.g. example.com or пример.рф. "
+                        "Leave empty to use the Checkmk host name as the domain — "
+                        "this lets one label-scoped rule cover many hosts."
+                    ),
                     element_template=String(custom_validate=(validators.LengthInRange(min_value=1),)),
                 ),
             ),

@@ -47,6 +47,7 @@ USER_AGENT = "checkmk-domain-registration/1.0 (+https://github.com/elcamlost/che
 #   .ru/.su/.рф  -> RIPN/TCI registry RDAP, reachable only through the
 #                   Coordination Center proxy (GET works). Returns ripn_state.
 #   .io/.me      -> Identity Digital RDAP (absent from bootstrap).
+#   .kz          -> KazNIC registry RDAP (absent from bootstrap).
 _RIPN = "https://cctld.ru/tci-ripn-rdap/domain/"
 _IDENTITY_DIGITAL = "https://rdap.identitydigital.services/rdap/domain/"
 DEFAULT_RDAP_ENDPOINTS = {
@@ -55,6 +56,7 @@ DEFAULT_RDAP_ENDPOINTS = {
     "xn--p1ai": _RIPN,  # .рф
     "io": _IDENTITY_DIGITAL,
     "me": _IDENTITY_DIGITAL,
+    "kz": "https://rdap.nic.kz/domain/",
 }
 
 # Reuse a lookup for a day by default: registration data barely moves and public

@@ -82,6 +82,11 @@ class TestEndpointRouting:
         run(capsys, ["nic.io"], rdap=fetch)
         assert seen["url"] == "https://rdap.identitydigital.services/rdap/domain/nic.io"
 
+    def test_kz_uses_kaznic_endpoint(self, capsys):
+        fetch, seen = self._capture_url(rdap_doc())
+        run(capsys, ["nic.kz"], rdap=fetch)
+        assert seen["url"] == "https://rdap.nic.kz/domain/nic.kz"
+
     def test_rf_punycode_endpoint_and_idna(self, capsys):
         fetch, seen = self._capture_url(ripn_doc())
         run(capsys, ["пример.рф"], rdap=fetch)

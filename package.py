@@ -20,7 +20,7 @@ DESCRIPTION = (
     "use built-in off-bootstrap endpoints, extensible per rule. One service per domain."
 )
 DOWNLOAD_URL = "https://github.com/elcamlost/checkmk-domain-registration"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 CHECKMK_MIN_VERSION = "2.3.0p1"
 
 # Subdirectories of SRC_DIR shipped inside cmk_addons_plugins/<PKG_NAME>/.

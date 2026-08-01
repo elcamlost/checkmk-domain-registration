@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.0]
+
+- Built-in off-bootstrap RDAP endpoint for `.kz` (KazNIC registry, `rdap.nic.kz`).
+- Domains list is now optional: an empty list falls back to the Checkmk host name,
+  so one label-scoped rule can monitor many hosts as their own domains.
+
 ## [1.0.0]
 
 - Initial release.

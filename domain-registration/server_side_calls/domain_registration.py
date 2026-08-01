@@ -17,7 +17,11 @@ def _commands(
     host_config: HostConfig,
 ) -> Iterable[SpecialAgentCommand]:
     args: list[str] = []
-    for domain in params["domains"]:
+
+    # Fall back to the Checkmk host name when no domains are listed, so a single
+    # label-scoped rule can monitor "this host is its own domain" for many hosts.
+    domains = params.get("domains") or [host_config.name]
+    for domain in domains:
         args += ["--domain", domain]
     args += ["--timeout", str(params.get("timeout", 30))]
     args += ["--cache-ttl", str(params.get("cache_ttl", 86400))]
